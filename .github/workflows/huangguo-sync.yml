@@ -1,0 +1,1046 @@
+name: 黄果短剧自动同步
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/huangguo-sync.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '17 20 * * *'
+
+concurrency:
+  group: huangguo-sync
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 准备现有自用源
+        run: |
+          set -eu
+          dest="$RUNNER_TEMP/huangguo"
+          mkdir -p "$dest"/source-tools/{upstream,patches,tests,vendor}
+          cp huangguo-mine.json "$dest/"
+          if [ -f huangguo-sync-state.json ]; then cp huangguo-sync-state.json "$dest/source-tools/upstream.lock.json"; fi
+      - name: 准备 sync-config.json
+        run: |
+          cd "$RUNNER_TEMP/huangguo/source-tools"
+          cat > sync-config.json <<'HG_FILE_END'
+          {
+            "upstream_url": "https://cdn.jsdelivr.net/npm/hghg-src@latest/hg.json",
+            "upstream_id": "com.hghubx.huangguo",
+            "local_id": "com.hghubx.huangguo.mine",
+            "output": "huangguo-mine.json"
+          }
+          HG_FILE_END
+      - name: 准备 sync.py
+        run: |
+          cd "$RUNNER_TEMP/huangguo/source-tools"
+          cat > sync.py <<'HG_FILE_END'
+          #!/usr/bin/env python3
+          """Fetch a source, apply reviewed exact patches, validate, then publish local files.
+
+          No login, media downloads, GitHub writes or upstream modifications are performed here.
+          The optional workflow commits the resulting files only after tests pass.
+          """
+          import argparse
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tempfile
+          from urllib.parse import urlsplit
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+          ROOT = Path(__file__).resolve().parents[1]
+          TOOLS = ROOT / 'source-tools'
+          MAX_BYTES = 512 * 1024
+
+
+          def read_json(path):
+              return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+          def version(value):
+              m = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9.-]+)?', str(value))
+              if not m:
+                  raise ValueError('源版本必须是三段数字')
+              return tuple(map(int, m.groups()))
+
+
+          def stable_digest(package):
+              return hashlib.sha256(json.dumps(package, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+          def check_url(url):
+              p = urlsplit(url)
+              if p.scheme != 'https' or not p.hostname or p.username or p.password:
+                  raise ValueError('上游必须是无凭据的 HTTPS JSON 地址')
+              return url
+
+
+          class HTTPSRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  check_url(newurl)
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+          def fetch_package(url):
+              request = Request(check_url(url), headers={'User-Agent': 'HGhubX-Personal-Source-Sync/1.0', 'Accept': 'application/json'})
+              with build_opener(HTTPSRedirect()).open(request, timeout=20) as response:
+                  data = response.read(MAX_BYTES + 1)
+              if len(data) > MAX_BYTES:
+                  raise ValueError('上游源包超过 512 KiB')
+              return json.loads(data)
+
+
+          def apply_patches(package):
+              if package.get('schemaVersion') != 1 or not isinstance(package.get('code'), str):
+                  raise ValueError('上游不是 HGhubX v1 JSON 源包')
+              code = package['code']
+              if 'const HGUX_STARTED_AT' in code:
+                  raise ValueError('上游已经带有本地补丁，不能重复叠加；请检查上游地址')
+              patches = read_json(TOOLS / 'patches/patches.json')
+              for patch in patches:
+                  expected = patch.get('count', 1)
+                  if code.count(patch['before']) != expected:
+                      raise ValueError(f"补丁冲突：{patch['name']}；保留旧版，需要重新核对作者改动")
+                  code = code.replace(patch['before'], patch['after'])
+              if 'host.fetch(' in code:
+                  raise ValueError('上游新增了未审查的网络请求，需要更新补丁')
+              return (TOOLS / 'patches/helpers.js').read_text() + '\n' + code + '\n' + (TOOLS / 'patches/wrappers.js').read_text()
+
+
+          def validate(path):
+              if os.environ.get('HG_ISOLATE_TESTS') == 'true':
+                  # Upstream JavaScript gets only read-only fixtures and no network or credentials.
+                  subprocess.run([
+                      'docker', 'run', '--rm', '--network=none', '--read-only', '--cap-drop=ALL',
+                      '--security-opt=no-new-privileges', '--memory=256m', '--pids-limit=64',
+                      '--user=65534:65534', '--tmpfs', '/tmp:rw,nosuid,nodev,size=16m',
+                      '-v', f'{TOOLS}:/tools:ro', '-v', f'{path}:/candidate.json:ro',
+                      '-e', 'HG_PACKAGE=/candidate.json', 'node:22-bookworm-slim',
+                      'sh', '-ec', 'node /tools/validate.mjs /candidate.json && node --test /tools/tests/source.test.cjs'
+                  ], check=True, timeout=150)
+                  return
+              subprocess.run(['node', str(TOOLS / 'validate.mjs'), str(path)], check=True, timeout=20)
+              env = {**os.environ, 'HG_PACKAGE': str(path)}
+              subprocess.run(['node', '--test', str(TOOLS / 'tests/source.test.cjs')], env=env, check=True, timeout=45)
+
+
+          def announce(changed, message):
+              print(message)
+              if os.environ.get('GITHUB_OUTPUT'):
+                  with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                      f.write(f'changed={str(changed).lower()}\n')
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument('--build-local', action='store_true', help='Rebuild saved baseline offline, keeping the current local version')
+              args = parser.parse_args()
+              config = read_json(TOOLS / 'sync-config.json')
+              current_path = ROOT / config['output']
+              # Only a single file in the repository root may be published.
+              if Path(config['output']).name != config['output'] or not config['output'].endswith('.json'):
+                  raise ValueError('output 必须是仓库根目录的 JSON 文件名')
+              current = read_json(current_path)
+              if current['manifest']['id'] != config['local_id']:
+                  raise ValueError('现有成品源 ID 与配置不一致')
+              if args.build_local:
+                  package = read_json(TOOLS / 'upstream/huangguo-baseline.json')
+                  output_version = current['manifest']['version']
+              else:
+                  if not config.get('upstream_url') or not config.get('upstream_id'):
+                      announce(False, '尚未配置原作者 JSON 地址和源 ID；本次不更新。')
+                      return
+                  if config['upstream_id'] == config['local_id'] or config['upstream_url'] in current.get('updateUrls', []):
+                      raise ValueError('不能把自用源当成原作者源，否则会循环更新')
+                  package = fetch_package(config['upstream_url'])
+                  if package.get('manifest', {}).get('id') != config['upstream_id']:
+                      raise ValueError('上游源 ID 不匹配；本次不更新')
+                  upstream_version = version(package['manifest']['version'])
+                  lock_path = TOOLS / 'upstream.lock.json'
+                  if lock_path.exists():
+                      lock = read_json(lock_path)
+                      if lock.get('url') == config['upstream_url']:
+                          if lock.get('sha256') == stable_digest(package):
+                              announce(False, '原作者文件没有变化。')
+                              return
+                          if upstream_version < version(lock['version']):
+                              raise ValueError('上游版本下降，可能是缓存旧文件；本次不更新')
+                  a, b, c = version(current['manifest']['version'])
+                  output_version = f'{a}.{b}.{c+1}'
+
+              # Exact patch guards run before any untrusted source code is evaluated.
+              candidate = json.loads(json.dumps(package))
+              candidate['code'] = apply_patches(package)
+              candidate.pop('signature', None)  # Modified source cannot carry the author's signature.
+              candidate['manifest'].update({
+                  'id': config['local_id'], 'version': output_version,
+                  'name': current['manifest']['name'], 'description': current['manifest']['description'],
+              })
+              candidate['updateUrls'] = current['updateUrls']
+              data = json.dumps(candidate, ensure_ascii=False, indent=2) + '\n'
+              with tempfile.TemporaryDirectory() as tmp:
+                  candidate_path = Path(tmp) / 'candidate.json'
+                  candidate_path.write_text(data)
+                  validate(candidate_path)
+              # All checks succeeded. Workflow publishes these files together in one commit.
+              current_path.write_text(data)
+              (TOOLS / 'source.js').write_text(candidate['code'])
+              if not args.build_local:
+                  (TOOLS / 'upstream/huangguo-baseline.json').write_text(json.dumps(package, ensure_ascii=False, indent=2) + '\n')
+                  (TOOLS / 'upstream.lock.json').write_text(json.dumps({
+                      'url': config['upstream_url'], 'id': config['upstream_id'],
+                      'version': package['manifest']['version'], 'sha256': stable_digest(package),
+                  }, ensure_ascii=False, indent=2) + '\n')
+              announce(True, f'校验通过，生成自用版 {output_version}；尚未在手机上验收。')
+
+
+          if __name__ == '__main__':
+              main()
+          HG_FILE_END
+      - name: 准备 patches/helpers.js
+        run: |
+          cd "$RUNNER_TEMP/huangguo/source-tools"
+          cat > patches/helpers.js <<'HG_FILE_END'
+          // Local UX fixes. No prefetch, account cache, or media URL cache.
+          const HGUX_STARTED_AT = Date.now();
+          const HGUX_LIMIT_MS = Math.max(2000, Math.min(12000, Number(host.info?.limits?.timeoutMs) || 12000));
+
+          function boundedFetch(request) {
+            const remaining = HGUX_LIMIT_MS - (Date.now() - HGUX_STARTED_AT) - 700;
+            // The native host rounds fetch timeouts to seconds and has a 2-second floor.
+            const budget = Math.floor(remaining / 1000) * 1000;
+            if (budget < 2000) throw new Error("请求耗时过长，请稍后重试或切换可用线路");
+            const requested = Number(request.timeoutMs) || 8000;
+            return host.fetch({ ...request, timeoutMs: Math.min(Math.max(2000, requested), budget) });
+          }
+
+          function needsImageCdn(node, depth = 0) {
+            if (!node || typeof node !== "object" || depth > 8) return false;
+            if ((typeof node.cover === "string" && node.cover.trim()) ||
+                (typeof node.avatar === "string" && node.avatar.trim())) return true;
+            return Object.keys(node).some(k => needsImageCdn(node[k], depth + 1));
+          }
+
+          function hguxCacheRead(key, ttl) {
+            try {
+              const c = JSON.parse(host.storage.get(`hgux:${key}`) || "null");
+              const age = nowSec() - c?.at;
+              if (c?.origin === baseOrigin() && age >= 0 && age < ttl) return c.data;
+            } catch (_) { /* cache is optional */ }
+            return null;
+          }
+
+          function hguxCacheWrite(key, data) {
+            try {
+              const text = JSON.stringify({ origin: baseOrigin(), at: nowSec(), data });
+              // At most 24 KiB UTF-8 for 8,000 UTF-16 code units, below the host's 32 KiB.
+              if (text.length <= 8000) host.storage.set(`hgux:${key}`, text);
+            } catch (_) { /* storage quota must not break browsing */ }
+            return data;
+          }
+
+          function positiveInteger(value, fallback, max = Number.MAX_SAFE_INTEGER) {
+            if (value === undefined || value === null || value === "") return fallback;
+            const n = Number(value);
+            return Number.isSafeInteger(n) && n > 0 ? Math.min(n, max) : fallback;
+          }
+
+          function requireId(value, label = "影片编号") {
+            const n = positiveInteger(value, 0);
+            if (!n) throw new Error(`${label}无效，请返回列表重新打开`);
+            return n;
+          }
+
+          function playableResult(data, id, ep) {
+            if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+            const valid = value => typeof value === "string" &&
+              /^https:\/\/[^\s/?#@]+(?:[/?#][^\s]*)?$/i.test(value.trim());
+            // Preserve the exact signed URL. Do not guess a CDN or turn a page into a stream.
+            const main = [data.video_url, data.streams?.main].find(valid);
+            const hevc = [data.video_url_hevc, data.streams?.hevc].find(valid);
+            if (!main && !hevc) return null;
+            if (data.id != null && Number(data.id) !== id) throw new Error("播放接口返回了其他影片，请刷新后重试");
+            const actualEp = data.ep ?? data.ep_num;
+            if (actualEp != null && Number(actualEp) !== ep) throw new Error("播放接口返回的集号不一致，请重新选集");
+            return {
+              ...data, id, ep,
+              title: typeof data.title === "string" ? data.title : `第 ${ep} 集`,
+              duration: Number.isFinite(Number(data.duration)) && Number(data.duration) >= 0 ? Number(data.duration) : 0,
+              video_url: (main || hevc).trim(),
+              ...(hevc ? { video_url_hevc: hevc.trim() } : {}),
+            };
+          }
+
+          function hguxMessage(error) {
+            const text = String(error?.message || error || "");
+            const match = text.match(/^(?:HTTP\s*)?(\d{3})(?:\b|：|:)/);
+            if (match) {
+              const status = Number(match[1]);
+              const messages = {
+                401: "登录已失效，请重新登录", 403: "站点拒绝请求，请检查当前线路或站点访问限制",
+                404: "内容或接口不存在，请刷新列表", 410: "该内容已下架",
+                429: "请求过于频繁，请稍后重试", 502: "上游服务暂时不可用，请稍后重试",
+                503: "上游服务暂时不可用，请稍后重试", 504: "上游响应超时，请稍后重试",
+              };
+              return `HTTP ${status}：${messages[status] || "站点请求失败，请稍后重试"}`;
+            }
+            if (/timeout|timed out|deadline/i.test(text)) return "请求超时，请重试或切换可用线路";
+            if (/transport_error|dns_error|failed to send|error sending|connection|certificate|tls/i.test(text)) {
+              return "连接源站失败，请检查网络或切换可用线路";
+            }
+            if (/JSON|Unexpected token|unexpected end/i.test(text)) return "站点返回的数据格式异常，请稍后重试或更新视频源";
+            // Keep useful business messages, never echo direct links or bearer credentials.
+            return text.replace(/https?:\/\/[^\s"'<>]+/gi, "[地址已隐藏]")
+              .replace(/Bearer\s+\S+/gi, "Bearer [已隐藏]").slice(0, 200) || "视频源请求失败，请重试";
+          }
+          HG_FILE_END
+      - name: 准备 patches/wrappers.js
+        run: |
+          cd "$RUNNER_TEMP/huangguo/source-tools"
+          cat > patches/wrappers.js <<'HG_FILE_END'
+
+          // Validate inputs before constructing upstream routes; preserve IDs and account state.
+          for (const method of Object.keys(module.exports)) {
+            const original = module.exports[method];
+            if (typeof original !== "function") continue;
+            module.exports[method] = function(input = {}, context) {
+              try {
+                const args = input && typeof input === "object" ? { ...input } : {};
+                if ("page" in args) args.page = positiveInteger(args.page, 1);
+                if ("size" in args) args.size = positiveInteger(args.size, 20, 100);
+                for (const key of ["id", "uid", "videoId"]) {
+                  if (key in args) args[key] = requireId(args[key], "内容编号");
+                }
+                if ("ep" in args && args.ep != null) args.ep = requireId(args.ep, "集号");
+                if (method === "search") {
+                  args.q = String(args.q ?? "").trim();
+                  if (!args.q) return { items: [], pagination: { page: args.page || 1, pages: 0, size: args.size || 20, total: 0 }, keyword: "" };
+                }
+                if (method === "commentSend") {
+                  args.text = String(args.text ?? "").trim();
+                  if (!args.text) throw new Error("评论不能为空");
+                }
+                const result = original.call(this, args, context);
+                if (method === "search" && result && typeof result === "object") result.keyword = args.q;
+                return result;
+              } catch (error) {
+                throw new Error(hguxMessage(error));
+              }
+            };
+          }
+          HG_FILE_END
+      - name: 准备 patches/patches.json
+        run: |
+          cd "$RUNNER_TEMP/huangguo/source-tools"
+          cat > patches/patches.json <<'HG_FILE_END'
+          [
+            {
+              "name": "image-cdn-on-demand",
+              "before": "  return normalizeMediaPayload(data, origin, loadImageCdn(origin));",
+              "after": "  return normalizeMediaPayload(data, origin, needsImageCdn(data) ? loadImageCdn(origin) : null);"
+            },
+            {
+              "name": "preserve-image-query",
+              "before": "  if (!pathname) return { primary: full, fallback: \"\" };",
+              "after": "  if (!pathname || /[?#]/.test(full)) return { primary: full, fallback: \"\" };"
+            },
+            {
+              "name": "optional-image-budget",
+              "before": "      timeoutMs: 5000,",
+              "after": "      timeoutMs: 2000,"
+            },
+            {
+              "name": "corrupt-session",
+              "before": "s.expiresAt <= nowSec() + 8 || s.seq >= 16000",
+              "after": "!Number.isFinite(s.expiresAt) || s.expiresAt <= nowSec() + 8 || !Number.isInteger(s.seq) || s.seq < 0 || s.seq >= 16000"
+            },
+            {
+              "name": "hot-tags-cache",
+              "before": "  hotTags() {\n    const resp",
+              "after": "  hotTags() {\n    const cached = hguxCacheRead(\"hot-tags\", 300);\n    if (cached && Array.isArray(cached.items)) return cached;\n    const resp"
+            },
+            {
+              "name": "malformed-tag-encoding",
+              "before": "      items.push({ name, slug: decodeURIComponent(m[1]) });",
+              "after": "      let slug;\n      try { slug = decodeURIComponent(m[1]); } catch (_) { continue; }\n      items.push({ name, slug });"
+            },
+            {
+              "name": "store-hot-tags",
+              "before": "    if (!items.length) throw new Error(\"未解析到官网热门标签\");\n    return { items };",
+              "after": "    if (!items.length) throw new Error(\"热门标签暂不可用，请稍后重试；仍可使用全部标签\");\n    return hguxCacheWrite(\"hot-tags\", { items });"
+            },
+            {
+              "name": "search-hot-cache",
+              "before": "  searchHot() {\n    try {",
+              "after": "  searchHot() {\n    const cached = hguxCacheRead(\"search-hot\", 300);\n    if (cached && Array.isArray(cached.items)) return cached;\n    try {"
+            },
+            {
+              "name": "store-search-hot",
+              "before": "        if (items.length) return { items };",
+              "after": "        if (items.length) return hguxCacheWrite(\"search-hot\", { items });"
+            },
+            {
+              "name": "store-search-hot-fallback",
+              "before": "    return edgeCall(\"public\", \"GET\", \"/api/search/hot\", null, false);",
+              "after": "    const result = edgeCall(\"public\", \"GET\", \"/api/search/hot\", null, false);\n    if (!Array.isArray(result?.items)) throw new Error(\"热搜数据格式异常，请稍后重试\");\n    return hguxCacheWrite(\"search-hot\", result);"
+            },
+            {
+              "name": "popularAuthors",
+              "before": "  popularAuthors({ page = 1, size = 100 } = {}) {\n    const startMs = Date.now();\n    const parseCount = (val) => {\n      if (typeof val === \"number\" && Number.isFinite(val) && val >= 0) return Math.floor(val);\n      if (typeof val !== \"string\") return null;\n      const text = val.trim().replace(/,/g, \"\");\n      if (!text) return null;\n      const m = /^(\\d+(?:\\.\\d+)?)(万|亿)?$/.exec(text);\n      if (!m) return null;\n      const base = Number(m[1]);\n      if (!Number.isFinite(base)) return null;\n      const scale = m[2] === \"亿\" ? 100000000 : m[2] === \"万\" ? 10000 : 1;\n      return Math.floor(base * scale);\n    };\n    const extractAuthor = (raw) => {\n      if (!raw || typeof raw !== \"object\") return null;\n      const counts = raw.counts && typeof raw.counts === \"object\" ? raw.counts : null;\n      const id = Number(raw.id ?? raw.user_id);\n      if (!Number.isSafeInteger(id) || id <= 0) return null;\n      const name = [raw.nickname, raw.name, raw.username]\n        .find((c) => typeof c === \"string\" && c.trim().length > 0)?.trim() || \"\";\n      if (!name) return null;\n      const followers = parseCount(\n        raw.followers ?? raw.follower_count ?? raw.followers_count ?? raw.fans ?? raw.fans_count\n        ?? counts?.followers ?? counts?.follower_count ?? counts?.followers_count ?? counts?.fans ?? counts?.fans_count\n      );\n      const item = { id, name, followersKnown: followers !== null };\n      if (typeof raw.avatar === \"string\" && raw.avatar) item.avatar = raw.avatar;\n      if (followers !== null) item.followers = followers;\n      return item;\n    };\n\n    const p = Math.max(1, Number(page) || 1);\n    const startFeed = (p - 1) * 2 + 1;\n    const maxBatches = 10;\n    const authorMap = new Map();\n    let upstreamPages = 1;\n\n    for (let offset = 0; offset < 2; offset += 1) {\n      const fp = startFeed + offset;\n      if (offset > 0 && fp > upstreamPages) break;\n      const res = edgeCall(\"public\", \"GET\", `/api/videos?page=${fp}&size=100`, null, false);\n      const pg = res?.pagination || res?.meta || {};\n      const reportedPages = Number(pg.pages ?? pg.total_pages ?? pg.page_count ?? pg.last_page ?? 1);\n      if (Number.isFinite(reportedPages) && reportedPages > 0) {\n        upstreamPages = Math.min(Math.floor(reportedPages), 20);\n      }\n      const cards = Array.isArray(res?.items) ? res.items : [];\n      if (!cards.length) break;\n      for (const card of cards) {\n        const a = extractAuthor(card?.author);\n        if (!a) continue;\n        const prev = authorMap.get(a.id);\n        if (\n          !prev\n          || (a.followersKnown && !prev.followersKnown)\n          || (a.followersKnown === prev.followersKnown && (a.followers || 0) > (prev.followers || 0))\n        ) {\n          authorMap.set(a.id, a);\n        }\n      }\n      if (fp >= upstreamPages) break;\n    }\n\n    const CACHE_KEY = \"author_stats_cache_v1\";\n    const CACHE_TTL_SEC = 6 * 3600;\n    const now = nowSec();\n    let statsCache = {};\n    try {\n      const rawCache = host.storage.get(CACHE_KEY);\n      if (rawCache) {\n        const parsed = JSON.parse(rawCache);\n        if (parsed && typeof parsed === \"object\") statsCache = parsed;\n      }\n    } catch (_) { statsCache = {}; }\n\n    let cacheDirty = false;\n    for (const [id, entry] of authorMap.entries()) {\n      if (entry.followersKnown) continue;\n      const cached = statsCache[String(id)];\n      if (Array.isArray(cached) && typeof cached[0] === \"number\" && typeof cached[1] === \"number\" && (now - cached[1]) < CACHE_TTL_SEC) {\n        entry.followers = cached[0];\n        entry.followersKnown = true;\n      }\n    }\n\n    let fetchedCount = 0;\n    for (const [id, entry] of authorMap.entries()) {\n      if (entry.followersKnown) continue;\n      if (fetchedCount >= 12 || (Date.now() - startMs) >= 7000) break;\n      fetchedCount += 1;\n      try {\n        const stats = edgeCall(\"public\", \"GET\", `/api/users/${id}/stats`, null, false);\n        const f = parseCount(stats?.followers ?? stats?.follower_count ?? stats?.followers_count ?? stats?.fans);\n        if (f !== null) {\n          entry.followers = f;\n          entry.followersKnown = true;\n          statsCache[String(id)] = [f, now];\n          cacheDirty = true;\n        }\n      } catch (_) { /* ignore individual stats failure */ }\n    }\n\n    if (cacheDirty) {\n      try {\n        const keys = Object.keys(statsCache);\n        if (keys.length > 350) {\n          keys.sort((a, b) => (statsCache[b]?.[1] || 0) - (statsCache[a]?.[1] || 0));\n          const trimmed = {};\n          for (const k of keys.slice(0, 300)) trimmed[k] = statsCache[k];\n          statsCache = trimmed;\n        }\n        host.storage.set(CACHE_KEY, JSON.stringify(statsCache));\n      } catch (_) { /* ignore storage quota */ }\n    }\n\n    const items = [...authorMap.values()].map(({ followersKnown, ...rest }) =>\n      followersKnown ? rest : (rest.avatar ? { id: rest.id, name: rest.name, avatar: rest.avatar } : { id: rest.id, name: rest.name })\n    );\n    const totalBatches = Math.max(1, Math.min(maxBatches, Math.ceil(upstreamPages / 2)));\n    return {\n      items,\n      pagination: { page: p, pages: totalBatches, size: Math.max(1, Number(size) || 100), total: items.length },\n      supported: true,\n    };\n  },\n\n",
+              "after": "  popularAuthors({ page = 1, size = 100 } = {}) {\n    const p = positiveInteger(page, 1);\n    const s = positiveInteger(size, 100, 100);\n    let authors = hguxCacheRead(\"authors\", 300);\n    if (!Array.isArray(authors)) {\n      const map = new Map();\n      // This is a directory sampled from the first two video pages, not a global rank.\n      // One stable snapshot is paginated locally; never fan out to one stats request per author.\n      for (let feedPage = 1; feedPage <= 2; feedPage += 1) {\n        const result = edgeCall(\"public\", \"GET\", `/api/videos?page=${feedPage}&size=100`, null, false, undefined, true);\n        if (!Array.isArray(result?.items)) throw new Error(\"作者目录数据格式异常，请稍后重试\");\n        for (const card of result.items) {\n          const a = card?.author;\n          const id = positiveInteger(a?.id ?? a?.user_id, 0);\n          const name = [a?.nickname, a?.name, a?.username].find(v => typeof v === \"string\" && v.trim());\n          if (!id || !name || map.has(id)) continue;\n          const item = { id, name: name.trim() };\n          if (typeof a.avatar === \"string\" && a.avatar.trim()) item.avatar = a.avatar.trim();\n          const followers = a.followers ?? a.follower_count ?? a.followers_count ?? a.fans ?? a.fans_count ?? a.counts?.followers;\n          const m = /^(\\d+(?:\\.\\d+)?)(万|亿)?$/.exec(String(followers ?? \"\").trim().replace(/,/g, \"\"));\n          if (m) item.followers = Math.floor(Number(m[1]) * (m[2] === \"亿\" ? 1e8 : m[2] === \"万\" ? 1e4 : 1));\n          map.set(id, item);\n        }\n        const pg = result.pagination || result.meta || {};\n        const pages = Number(pg.pages ?? pg.total_pages ?? pg.page_count ?? pg.last_page);\n        if (!result.items.length || (Number.isFinite(pages) && feedPage >= pages) || result.items.length < 100) break;\n      }\n      authors = [...map.values()];\n      hguxCacheWrite(\"authors\", authors);\n    }\n    const items = authors.slice((p - 1) * s, p * s);\n    if (needsImageCdn(items)) normalizeMediaPayload(items, baseOrigin(), loadImageCdn(baseOrigin()));\n    return { items, pagination: { page: p, pages: Math.ceil(authors.length / s), size: s, total: authors.length }, supported: true };\n  },\n\n"
+            },
+            {
+              "name": "playback",
+              "before": "  playback({ id, ep = 1 }) {\n    const hasUrl = (obj) => Boolean(\n      obj && (\n        (typeof obj.video_url === \"string\" && obj.video_url.trim()) ||\n        (typeof obj.video_url_hevc === \"string\" && obj.video_url_hevc.trim()) ||\n        (typeof obj.streams?.main === \"string\" && obj.streams.main.trim()) ||\n        (typeof obj.streams?.hevc === \"string\" && obj.streams.hevc.trim())\n      )\n    );\n    let primary = null;\n    let primaryErr = null;\n    try {\n      primary = edgeCall(\"playback\", \"POST\", `/api/videos/${id}/episodes/${ep}/playback`, {}, true);\n      if (hasUrl(primary)) return primary;\n    } catch (e) {\n      primaryErr = e;\n    }\n    try {\n      const legacy = edgeCall(\"playback\", \"GET\", `/api/videos/${id}/play?ep=${ep}&page_texts=0`, null, true);\n      if (hasUrl(legacy) || primaryErr) return legacy;\n      return primary || legacy;\n    } catch (legacyErr) {\n      if (primary) return primary;\n      throw primaryErr || legacyErr;\n    }\n  },\n\n",
+              "after": "  playback({ id, ep = 1 }) {\n    id = requireId(id);\n    ep = requireId(ep, \"集号\");\n    let primaryError = null;\n    try {\n      const result = playableResult(edgeCall(\"playback\", \"POST\", `/api/videos/${id}/episodes/${ep}/playback`, {}, true), id, ep);\n      if (result) return result;\n    } catch (error) {\n      // Authentication / access restrictions / rate limits need user action, not a second request.\n      if (/^(?:HTTP\\s*)?(?:401|403|410|429)\\b/.test(String(error?.message || error))) throw error;\n      if (/其他影片|集号不一致/.test(String(error?.message || error))) throw error;\n      primaryError = error;\n    }\n    try {\n      const legacy = playableResult(edgeCall(\"playback\", \"GET\", `/api/videos/${id}/play?ep=${ep}&page_texts=0`, null, true, undefined, true), id, ep);\n      if (legacy) return legacy;\n    } catch (error) {\n      throw error;\n    }\n    if (primaryError) throw primaryError;\n    throw new Error(\"该集暂未返回有效播放地址，请重试或选择其他集数\");\n  },\n\n"
+            },
+            {
+              "name": "bounded-network-calls",
+              "before": "host.fetch(",
+              "after": "boundedFetch(",
+              "count": 11
+            }
+          ]
+          HG_FILE_END
+      - name: 准备 validate.mjs
+        run: |
+          cd "$RUNNER_TEMP/huangguo/source-tools"
+          cat > validate.mjs <<'HG_FILE_END'
+          import fs from 'node:fs';
+          import { validateSourcePackage, checkSourceScriptSyntax } from './vendor/source-preflight.mjs';
+          const text = fs.readFileSync(process.argv[2], 'utf8');
+          if (Buffer.byteLength(text) > 512 * 1024) throw new Error('JSON source exceeds 512 KiB');
+          const pkg = JSON.parse(text);
+          validateSourcePackage(pkg);
+          checkSourceScriptSyntax(pkg.code);
+          console.log('HGhubX package and JavaScript syntax validated.');
+          HG_FILE_END
+      - name: 准备 vendor/source-preflight.mjs
+        run: |
+          cd "$RUNNER_TEMP/huangguo/source-tools"
+          cat > vendor/source-preflight.mjs <<'HG_FILE_END'
+          import { Script } from "node:vm";
+
+          // 静态开发预检；导入、QuickJS 执行、验签和真实网络仍由 Rust 宿主负责。
+          // 字节上限和 v1 字段约束参照 src-tauri/src/source/manifest.rs。
+          const MAX_CODE_BYTES = 256 * 1024;
+          const MAX_PACKAGE_BYTES = 512 * 1024;
+          const MAX_U32 = 0xffff_ffff;
+
+          function fail(field, reason) {
+            throw new Error(`${field}：${reason}`);
+          }
+
+          // Rust str::trim 使用 Unicode White_Space；不要用包含 BOM 的 JS trim 替代。
+          const trim = (value) => value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+          const absent = (value) => value === undefined || value === null;
+          const isBoolean = (value) => typeof value === "boolean";
+          const chars = (value) => Array.from(value).length;
+
+          function object(value, field) {
+            if (!value || typeof value !== "object" || Array.isArray(value)) fail(field, "必须是对象");
+            return value;
+          }
+
+          function string(value, field) {
+            if (typeof value !== "string") fail(field, "必须是字符串");
+            return value;
+          }
+
+          function fields(record, path, names, predicate, reason) {
+            for (const name of names) {
+              if (record[name] !== undefined && !predicate(record[name])) fail(`${path}.${name}`, reason);
+            }
+          }
+
+          function list(value, field, max) {
+            if (value === undefined) return [];
+            if (!Array.isArray(value)) fail(field, "必须是数组");
+            if (value.length > max) fail(field, `最多 ${max} 项`);
+            return value;
+          }
+
+          function text(value, field, max, noHtml = false) {
+            const normalized = trim(string(value, field));
+            if (!normalized || chars(normalized) > max || (noHtml && /[<>]/u.test(normalized))) {
+              fail(field, `不能为空，最多 ${max} 字符${noHtml ? "，且不能包含 HTML 标签" : ""}`);
+            }
+            return normalized;
+          }
+
+          function validVersion(value) {
+            const parts = trim(value).split("-", 1)[0].split(".");
+            return parts.length === 3
+              && parts.every((part) => /^\+?[0-9]+$/u.test(part) && Number(part) <= MAX_U32)
+              && Buffer.byteLength(value) <= 32
+              && !value.includes("..") && !/[\\/]/u.test(value);
+          }
+
+          function urls(value, field, max) {
+            const entries = list(value, field, max);
+            entries.forEach((entry, index) => {
+              const path = `${field}[${index}]`;
+              const raw = string(entry, path);
+              if (/\p{Cc}/u.test(raw)) fail(path, "地址不得包含控制字符");
+              let url;
+              try {
+                url = new URL(raw);
+              } catch {
+                fail(path, "必须是有效的 HTTPS 地址");
+              }
+              if (url.protocol !== "https:" || !url.hostname || url.username || url.password) {
+                fail(path, "必须是带主机名且不含认证信息的 HTTPS 地址");
+              }
+              const host = url.hostname.replace(/\.+$/u, "").toLowerCase();
+              if (["tauri.localhost", "hg.localhost", "ipc.localhost"].includes(host)) {
+                fail(path, "不能使用应用内协议主机名");
+              }
+              // 不做 DNS、IP 路由或重定向探测；这些策略由宿主按当前模式执行。
+            });
+            return entries.length;
+          }
+
+          function bools(value, path, names, optionalNames = []) {
+            if (value === undefined) return {};
+            const record = object(value, path);
+            fields(record, path, names, isBoolean, "必须是布尔值");
+            for (const name of optionalNames) {
+              if (!absent(record[name]) && !isBoolean(record[name])) fail(`${path}.${name}`, "必须是布尔值或 null");
+            }
+            return record;
+          }
+
+          function sortList(value, field) {
+            let defaults = 0;
+            list(value, field, 16).forEach((entry, index) => {
+              const path = `${field}[${index}]`;
+              if (typeof entry === "string") {
+                text(entry, path, 32);
+                return;
+              }
+              const sort = object(entry, path);
+              text(sort.key, `${path}.key`, 32);
+              text(sort.name, `${path}.name`, 32);
+              fields(sort, path, ["default"], isBoolean, "必须是布尔值");
+              if (sort.default === true && ++defaults > 1) fail(field, "最多只能指定一个默认排序");
+            });
+          }
+
+          function catalogList(value, field, max, channel = false) {
+            list(value, field, max).forEach((entry, index) => {
+              const path = `${field}[${index}]`;
+              const item = object(entry, path);
+              text(item.id, `${path}.id`, 64);
+              text(item.label, `${path}.label`, 64, true);
+              if (!absent(item.icon)) text(item.icon, `${path}.icon`, 24, true);
+              sortList(item.sorts, `${path}.sorts`);
+              if (!channel) return;
+              if (!absent(item.kind)) string(item.kind, `${path}.kind`);
+              if (absent(item.preview)) return;
+              const preview = object(item.preview, `${path}.preview`);
+              if (!absent(preview.limit) && (!Number.isInteger(preview.limit) || preview.limit < 1 || preview.limit > 20)) {
+                fail(`${path}.preview.limit`, "必须是 1 至 20 之间的整数");
+              }
+              for (const key of ["cate", "moreLabel", "moreCate", "moreName"]) {
+                if (!absent(preview[key])) text(preview[key], `${path}.preview.${key}`, 64, true);
+              }
+              if (!absent(preview.moreKind) && !["channel", "ranks"].includes(preview.moreKind)) {
+                fail(`${path}.preview.moreKind`, "必须是 channel 或 ranks");
+              }
+            });
+          }
+
+          function isCanonicalEncoding(value, encoding, size) {
+            const decoded = Buffer.from(value, encoding);
+            return decoded.length === size && decoded.toString(encoding) === value;
+          }
+
+          function imageMaterial(value, field) {
+            const raw = string(value, field);
+            if (raw.length === 16 && !/[^\x00-\x7f]/u.test(raw)) return;
+            const normalized = trim(raw);
+            if (!isCanonicalEncoding(normalized, "base64", 16) && !isCanonicalEncoding(normalized, "base64url", 16)) {
+              fail(field, "必须是 16 字节 ASCII，或解码为 16 字节的 Base64 / Base64URL");
+            }
+          }
+
+          /** 仅检查形状，不验签，也不影响客户端的信任策略。 */
+          export function validateSourceSignatureShape(pkg) {
+            if (absent(pkg.signature)) return;
+            const signature = object(pkg.signature, "signature");
+            if (string(signature.algorithm, "signature.algorithm").toLowerCase() !== "ed25519") {
+              fail("signature.algorithm", "必须是 ed25519");
+            }
+            fields(signature, "signature", ["keyId"], (value) => typeof value === "string", "必须是字符串");
+            const sig = string(signature.sig, "signature.sig");
+            if (absent(signature.publicKey)) return;
+            const publicKey = trim(string(signature.publicKey, "signature.publicKey"));
+            // 正式宿主在没有受信公钥且包未附非空公钥时按未签名处理。
+            if (!publicKey) return;
+            if (!isCanonicalEncoding(publicKey, "base64url", 32)) fail("signature.publicKey", "必须是 32 字节无填充 Base64URL");
+            if (!isCanonicalEncoding(trim(sig), "base64url", 64)) fail("signature.sig", "必须是 64 字节无填充 Base64URL");
+          }
+
+          /** 校验将要打包的 v1 对象；失败仅输出字段位置，不输出插件内容或网址。 */
+          export function validateSourcePackage(pkg) {
+            object(pkg, "package");
+            let serialized;
+            try {
+              serialized = JSON.stringify(pkg);
+            } catch {
+              fail("package", "必须能够序列化为 JSON");
+            }
+            if (Buffer.byteLength(serialized) > MAX_PACKAGE_BYTES) fail("package", "序列化后不能超过 512 KiB");
+            if (pkg.schemaVersion !== 1) fail("schemaVersion", "必须是数字 1");
+            const manifest = object(pkg.manifest, "manifest");
+            if (manifest.schemaVersion !== 1) fail("manifest.schemaVersion", "必须是数字 1");
+            if (trim(string(manifest.apiVersion, "manifest.apiVersion")) !== "1") fail("manifest.apiVersion", "必须是字符串 1");
+            const id = string(manifest.id, "manifest.id");
+            if (id.length < 3 || id.length > 96 || id.includes("..") || /[^a-z0-9._-]/u.test(id)
+              || !/^[a-z0-9]/u.test(id) || !/[a-z0-9]$/u.test(id)) {
+              fail("manifest.id", "必须是 3 至 96 位小写字母、数字、点、横杠或下划线；首尾为字母或数字且不含连续点");
+            }
+            if (!validVersion(string(manifest.version, "manifest.version"))) {
+              fail("manifest.version", "必须是客户端支持的版本号，例如 1.0.0");
+            }
+            text(manifest.name, "manifest.name", 80, true);
+            fields(manifest, "manifest", ["description", "author"], (value) => typeof value === "string", "必须是字符串");
+            const runtime = object(manifest.runtime, "manifest.runtime");
+            if (runtime.kind !== "quickjs") fail("manifest.runtime.kind", "必须是 quickjs");
+            if (runtime.entry !== undefined) {
+              const entry = string(runtime.entry, "manifest.runtime.entry");
+              if (entry.includes("..") || /^[\\/]/u.test(entry)) fail("manifest.runtime.entry", "包含非法路径");
+            }
+
+            const network = manifest.network === undefined ? {} : object(manifest.network, "manifest.network");
+            const hasNetwork = ["origins", "mediaOrigins", "publishOrigins"]
+              .map((name) => urls(network[name], `manifest.network.${name}`, 16))
+              .some(Boolean);
+            urls(pkg.updateUrls, "updateUrls", 8);
+
+            const caps = bools(manifest.capabilities, "manifest.capabilities", ["home", "search", "posts", "account", "lines"]);
+            bools(caps.catalog, "manifest.capabilities.catalog", ["categories", "tags", "rankings", "authors"], ["topics"]);
+            const detail = bools(caps.detail, "manifest.capabilities.detail", ["episodes", "related", "comments"]);
+            const playback = bools(caps.playback, "manifest.capabilities.playback", ["hls", "mp4", "subtitles"]);
+            if (caps.search !== true) fail("manifest.capabilities.search", "必须启用核心搜索能力");
+            if (detail.episodes !== true) fail("manifest.capabilities.detail.episodes", "必须启用核心选集能力");
+            if (hasNetwork && playback.hls !== true && playback.mp4 !== true) {
+              fail("manifest.capabilities.playback", "联网源必须启用 hls 或 mp4");
+            }
+
+            const code = string(pkg.code, "code");
+            if (!trim(code)) fail("code", "脚本不能为空");
+            if (Buffer.byteLength(code) > MAX_CODE_BYTES) fail("code", "脚本不能超过 256 KiB");
+            if (!absent(manifest.media)) {
+              const media = object(manifest.media, "manifest.media");
+              if (!absent(media.imageDecrypt)) {
+                const decrypt = object(media.imageDecrypt, "manifest.media.imageDecrypt");
+                if (string(decrypt.algorithm, "manifest.media.imageDecrypt.algorithm").toLowerCase() !== "aes-128-cbc") {
+                  fail("manifest.media.imageDecrypt.algorithm", "必须是 aes-128-cbc");
+                }
+                imageMaterial(decrypt.key, "manifest.media.imageDecrypt.key");
+                imageMaterial(decrypt.iv, "manifest.media.imageDecrypt.iv");
+              }
+            }
+            if (!absent(manifest.catalog)) {
+              const catalog = object(manifest.catalog, "manifest.catalog");
+              catalogList(catalog.shortcuts, "manifest.catalog.shortcuts", 8);
+              catalogList(catalog.channels, "manifest.catalog.channels", 24, true);
+            }
+            if (!absent(manifest.links)) {
+              const links = object(manifest.links, "manifest.links");
+              if (!absent(links.videoIdPathPattern)) {
+                const pathPattern = string(links.videoIdPathPattern, "manifest.links.videoIdPathPattern");
+                if (!trim(pathPattern) || Buffer.byteLength(pathPattern) > 128) {
+                  fail("manifest.links.videoIdPathPattern", "不能为空或超过 128 字节");
+                }
+              }
+            }
+            validateSourceSignatureShape(pkg);
+          }
+
+          /** 按宿主包装编译 JavaScript，不执行插件；V8 检查不是 QuickJS 导入验证。 */
+          export function checkSourceScriptSyntax(code) {
+            string(code, "code");
+            const wrapped = `const __mod = { exports: {} };\n(function(module, exports, host) {\n${code}\n})(__mod, __mod.exports, globalThis.host);\nglobalThis.__SOURCE__ = (__mod.exports && Object.keys(__mod.exports).length) ? __mod.exports : (globalThis.source || __mod.exports);\n`;
+            try {
+              new Script(wrapped, { filename: "source.js", lineOffset: -2 });
+            } catch (error) {
+              const line = /^source\.js:(\d+)\b/u.exec(error.stack ?? "")?.[1];
+              fail("code", `JavaScript 语法检查失败${line ? `（第 ${line} 行附近）` : ""}`);
+            }
+          }
+          HG_FILE_END
+      - name: 准备 tests/source.test.cjs
+        run: |
+          cd "$RUNNER_TEMP/huangguo/source-tools"
+          cat > tests/source.test.cjs <<'HG_FILE_END'
+          'use strict';
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          const assert = require('node:assert/strict');
+          const test = require('node:test');
+          const path = require('node:path');
+          const pkg = JSON.parse(fs.readFileSync(process.env.HG_PACKAGE || path.resolve(__dirname, '../../huangguo-mine.json'), 'utf8'));
+          const copy = value => JSON.parse(JSON.stringify(value));
+
+          function sandbox(options = {}) {
+            const calls = [];
+            const storage = options.storage || new Map();
+            let clock = 1800000000000;
+            const host = {
+              info: { baseUrl: options.origin || 'https://example.test', origins: ['https://example.test'], limits: { timeoutMs: options.limit || 12000 } },
+              auth: { token: null },
+              storage: { get: k => storage.get(k) ?? null, set: (k, v) => { if (v === null) storage.delete(k); else storage.set(k, v); } },
+              fetch: req => { calls.push(copy(req)); return options.fetch ? options.fetch(req) : { ok: true, status: 200, text: '{}', headers: {} }; },
+              htmlQuery: options.htmlQuery || (() => []),
+              crypto: { base64Encode: text => ({ b64: Buffer.from(text).toString('base64') }), base64Decode: text => Buffer.from(text, 'base64').toString('utf8') },
+            };
+            const context = vm.createContext({ host, module: { exports: {} }, Date: class extends Date { static now() { return clock; } } });
+            vm.runInContext(pkg.code, context, { timeout: 1000 });
+            return {
+              api: context.module.exports, context, host, calls, storage,
+              eval: code => vm.runInContext(code, context, { timeout: 1000 }),
+              mockRaw(fn) { context.rawMock = fn; this.eval('rawEdgeCall = rawMock'); },
+              advance(ms) { clock += ms; },
+            };
+          }
+
+          test('stable source identity, version and self-update endpoints', () => {
+            assert.equal(pkg.manifest.id, 'com.hghubx.huangguo.mine');
+            assert.match(pkg.manifest.version, /^\d+\.\d+\.\d+$/);
+            assert.ok(pkg.updateUrls.every(u => u.includes('bowenyi20/hgyuan') && u.endsWith('/huangguo-mine.json')));
+          });
+          test('init is offline and does not clear state', () => {
+            const s = sandbox({ storage: new Map([['existing', 'keep']]) });
+            assert.equal(s.api.init().ok, true); assert.equal(s.calls.length, 0); assert.equal(s.storage.get('existing'), 'keep');
+          });
+          test('counts and image-free payloads make no homepage request', () => {
+            const s = sandbox(); s.mockRaw(() => ({ followers: 4 }));
+            assert.equal(s.api.userStats({ id: 42 }).followers, 4); assert.equal(s.calls.length, 0);
+          });
+          test('signed cover query and fragments are preserved exactly', () => {
+            const s = sandbox();
+            const value = s.eval('resolveImageCandidate("https://img.test/a.jpg?sig=a%2Bb&expires=99#x", "https://example.test", {base:"https://webp.test",hosts:["img.test"]})');
+            assert.equal(value.primary, 'https://img.test/a.jpg?sig=a%2Bb&expires=99#x'); assert.equal(value.fallback, '');
+          });
+          test('unsigned CDN rewrite preserves original cover as fallback', () => {
+            const s = sandbox();
+            const value = s.eval('normalizeMediaPayload({cover:"//img.test/a.jpg"}, "https://example.test", {base:"https://webp.test",hosts:["img.test"]})');
+            assert.equal(value.cover, 'https://webp.test/a.jpg.webp'); assert.deepEqual(copy(value.cover_fallbacks), ['https://img.test/a.jpg']);
+          });
+          test('slow optional cover config never prevents list return', () => {
+            const s = sandbox({ fetch: () => { throw new Error('timeout'); } });
+            s.mockRaw(() => ({ items: [{ id: 1, cover: '/cover.jpg' }] }));
+            const result = s.api.home({});
+            assert.equal(result.items[0].cover, 'https://example.test/cover.jpg'); assert.equal(s.calls.length, 1); assert.equal(s.calls[0].timeoutMs, 2000);
+          });
+          test('valid playback returns exact main and HEVC signed URLs with no extra call', () => {
+            const s = sandbox(); let count = 0;
+            s.mockRaw(() => { count++; return { streams: { main: 'https://media.test/a.m3u8?sig=x%2By', hevc: 'https://media.test/h.m3u8' } }; });
+            const p = s.api.playback({ id: 12, ep: 3 });
+            assert.equal(p.video_url, 'https://media.test/a.m3u8?sig=x%2By'); assert.equal(p.video_url_hevc, 'https://media.test/h.m3u8'); assert.equal(p.ep, 3); assert.equal(count, 1);
+          });
+          test('empty primary playback uses usable legacy data without loading image config', () => {
+            const s = sandbox(); const methods = [];
+            s.mockRaw((scope, method) => { methods.push(method); return method === 'POST' ? {} : { cover: '/unused.jpg', video_url: 'https://media.test/a.mp4' }; });
+            assert.equal(s.api.playback({ id: 12 }).video_url, 'https://media.test/a.mp4'); assert.deepEqual(methods, ['POST', 'GET']); assert.equal(s.calls.length, 0);
+          });
+          test('both playback responses missing URLs report actionable failure', () => {
+            const s = sandbox(); s.mockRaw(() => ({}));
+            assert.throws(() => s.api.playback({ id: 12 }), /暂未返回有效播放地址/);
+          });
+          test('primary failure plus empty legacy does not masquerade as success', () => {
+            const s = sandbox(); s.mockRaw((scope, method) => { if (method === 'POST') throw new Error('transport_error'); return {}; });
+            assert.throws(() => s.api.playback({ id: 12 }), /连接源站失败/);
+          });
+          test('401, 403 and 429 do not trigger a redundant legacy playback call', () => {
+            for (const status of [401, 403, 429]) {
+              const s = sandbox(); let count = 0;
+              s.mockRaw(() => { count++; throw new Error(`HTTP ${status}`); });
+              assert.throws(() => s.api.playback({ id: 12 }), new RegExp(`^Error: HTTP ${status}`)); assert.equal(count, 1);
+            }
+          });
+          test('wrong episode or video is rejected before returning playback', () => {
+            for (const extra of [{ id: 13 }, { ep: 4 }]) {
+              const s = sandbox(); s.mockRaw(() => ({ video_url: 'https://media.test/a.mp4', ...extra }));
+              assert.throws(() => s.api.playback({ id: 12, ep: 3 }), /其他影片|集号不一致/);
+            }
+          });
+          test('invalid media schemes are not treated as playable', () => {
+            for (const url of ['javascript:alert(1)', 'http://media.test/a', '/video/1', 'https://u:p@media.test/a']) {
+              const s = sandbox(); s.mockRaw(() => ({ video_url: url })); assert.throws(() => s.api.playback({ id: 12 }), /有效播放地址/);
+            }
+          });
+          test('HEVC-only response stays usable without inventing a second stream', () => {
+            const s = sandbox(); s.mockRaw(() => ({ video_url_hevc: 'https://media.test/hevc.m3u8' }));
+            assert.equal(s.api.playback({ id: 12 }).video_url, 'https://media.test/hevc.m3u8');
+          });
+          test('empty search avoids request, normal search trims and encodes keyword', () => {
+            const s = sandbox(); const requests = [];
+            s.mockRaw((...args) => { requests.push(args); return { items: [], pagination: {page:1,pages:0,size:20,total:0} }; });
+            assert.equal(s.api.search({ q: '   ' }).items.length, 0); assert.equal(requests.length, 0);
+            assert.equal(s.api.search({ q: ' 测试 &名字 ' }).keyword, '测试 &名字');
+            assert.match(requests[0][2], /q=%E6%B5%8B%E8%AF%95%20%26%E5%90%8D%E5%AD%97/);
+          });
+          test('pagination input is integral and capped; IDs cannot inject routes', () => {
+            const s = sandbox(); let route;
+            s.mockRaw((scope, method, path) => { route = path; return {items:[]}; });
+            s.api.home({ page: -2, size: 999 }); assert.equal(route, '/api/videos?page=1&size=100');
+            assert.throws(() => s.api.detail({ id: '../account/me' }), /编号无效/);
+          });
+          test('malformed tag encoding does not break other tags; fresh cache skips fetch', () => {
+            const storage = new Map();
+            const htmlQuery = () => [{text:'bad',attrs:{href:'/tag/%ZZ'}},{text:'有效',attrs:{href:'/tag/%E6%9C%89%E6%95%88'}}];
+            let s = sandbox({storage,htmlQuery}); assert.equal(s.api.hotTags().items[0].slug, '有效');
+            s = sandbox({storage,fetch:()=>{throw new Error('should use cache');}}); assert.equal(s.api.hotTags().items.length,1); assert.equal(s.calls.length,0);
+          });
+          test('hot tags cache is isolated by chosen origin and expires', () => {
+            const storage = new Map(); const s = sandbox({storage});
+            s.eval('hguxCacheWrite("hot-tags", {items:[]})'); s.advance(301000); assert.equal(s.eval('hguxCacheRead("hot-tags",300)'),null);
+            const other = sandbox({storage,origin:'https://other.test'}); assert.equal(other.eval('hguxCacheRead("hot-tags",300)'),null);
+          });
+          test('authors honor requested size and report exact sampled total; no per-author stats fanout', () => {
+            const storage = new Map(); let requests = 0;
+            const upstream = () => { requests++; return { items: Array.from({ length: 15 }, (_, i) => ({ author: {id:i%12+1,name:`Author${i%12+1}`} })), pagination:{pages:1} }; };
+            let s = sandbox({storage}); s.mockRaw(upstream);
+            let result = s.api.popularAuthors({page:1,size:5}); assert.equal(result.items.length,5); assert.equal(result.pagination.total,12); assert.equal(result.pagination.pages,3);
+            s = sandbox({storage}); s.mockRaw(upstream); result = s.api.popularAuthors({page:2,size:5}); assert.equal(result.items[0].id,6); assert.equal(requests,1);
+            result = s.api.popularAuthors({page:4,size:5}); assert.equal(result.items.length,0); assert.equal(result.pagination.total,12);
+          });
+          test('unknown follower count is omitted; known 万/亿 is parsed', () => {
+            const s = sandbox(); s.mockRaw(() => ({items:[{author:{id:1,name:'A'}},{author:{id:2,name:'B',followers:'1.2万'}}]}));
+            const result=s.api.popularAuthors({}); assert.equal('followers' in result.items[0],false); assert.equal(result.items[1].followers,12000);
+          });
+          test('network budget prevents a new fetch after time is nearly exhausted', () => {
+            const s = sandbox(); s.eval('boundedFetch({url:"https://example.test/"})'); assert.equal(s.calls[0].timeoutMs,8000);
+            s.advance(9500); assert.throws(() => s.eval('boundedFetch({url:"https://example.test/"})'), /耗时过长/); assert.equal(s.calls.length,1);
+          });
+          test('short probe budget is respected', () => {
+            const s = sandbox({limit:3000}); s.eval('boundedFetch({url:"https://example.test/"})'); assert.equal(s.calls[0].timeoutMs,2000);
+          });
+          test('corrupt cached session is ignored', () => {
+            const s = sandbox(); const bad={sid:'s',reqKey:'a',resKey:'b',expiresAt:9999999999,seq:'2'};
+            s.storage.set('edge_sess:dynamic:https://example.test',JSON.stringify(bad)); assert.equal(s.eval('loadSession("https://example.test", "dynamic")'),null);
+          });
+          test('public JSON transport still uses original protocol and unwraps server response', () => {
+            const s = sandbox({fetch:req=>({ok:true,status:200,headers:{'x-hg-public-json':'1'},text:JSON.stringify({status:1,data:{items:[],pagination:{page:2,pages:2,size:5,total:10}}})})});
+            const result=s.api.home({page:2,size:5}); assert.equal(result.pagination.page,2); assert.equal(s.calls.length,1);
+            assert.equal(s.calls[0].headers['X-HG-Public-JSON'],'1'); assert.equal(JSON.parse(s.calls[0].body).path,'/api/videos?page=2&size=5');
+          });
+          test('mutations are not cached and upstream failure is never returned as success', () => {
+            const s = sandbox(); let count=0;
+            s.mockRaw(()=>{count++;throw new Error('HTTP 503');});
+            assert.throws(()=>s.api.collect({id:1,on:true}),/HTTP 503/); assert.equal(count,1); assert.equal(s.storage.size,0);
+          });
+          test('errors redact URLs and preserve login status recognized by the client', () => {
+            const s = sandbox(); s.mockRaw(()=>{throw new Error('401');}); assert.throws(()=>s.api.me(),/HTTP 401/);
+            const message=s.eval('hguxMessage(new Error("failure https://example.test/a?token=SECRET Bearer TOKEN"))'); assert.ok(!message.includes('SECRET')); assert.ok(!message.includes('TOKEN'));
+          });
+          HG_FILE_END
+      - name: 准备 vendor/NOTICE.md
+        run: |
+          cd "$RUNNER_TEMP/huangguo/source-tools"
+          cat > vendor/NOTICE.md <<'HG_FILE_END'
+          # HGhubX 预检代码
+
+          来源：https://github.com/zxsos/HGhubX/blob/main/scripts/lib/source-preflight.mjs
+
+          检索日期：2026-12-05。未修改源代码。许可见 HGhubX-LICENSE.txt。
+
+          SHA-256：52cc6e681294a2abb7eaf03c50017bcbbdc09796137db747d3c421914b93e9fb
+          HG_FILE_END
+      - name: 准备 vendor/HGhubX-LICENSE.txt
+        run: |
+          cd "$RUNNER_TEMP/huangguo/source-tools"
+          cat > vendor/HGhubX-LICENSE.txt <<'HG_FILE_END'
+          # PolyForm Noncommercial License 1.0.0
+
+          <https://polyformproject.org/licenses/noncommercial/1.0.0>
+
+          Required Notice: Copyright (c) 2026 HGhubX contributors (https://github.com/zxsos/HGhubX)
+
+          ## Acceptance
+
+          In order to get any license under these terms, you must agree
+          to them as both strict obligations and conditions to all
+          your licenses.
+
+          ## Copyright License
+
+          The licensor grants you a copyright license for the
+          software to do everything you might do with the software
+          that would otherwise infringe the licensor's copyright
+          in it for any permitted purpose.  However, you may
+          only distribute the software according to [Distribution
+          License](#distribution-license) and make changes or new works
+          based on the software according to [Changes and New Works
+          License](#changes-and-new-works-license).
+
+          ## Distribution License
+
+          The licensor grants you an additional copyright license
+          to distribute copies of the software.  Your license
+          to distribute covers distributing the software with
+          changes and new works permitted by [Changes and New Works
+          License](#changes-and-new-works-license).
+
+          ## Notices
+
+          You must ensure that anyone who gets a copy of any part of
+          the software from you also gets a copy of these terms or the
+          URL for them above, as well as copies of any plain-text lines
+          beginning with `Required Notice:` that the licensor provided
+          with the software.  For example:
+
+          > Required Notice: Copyright Yoyodyne, Inc. (http://example.com)
+
+          ## Changes and New Works License
+
+          The licensor grants you an additional copyright license to
+          make changes and new works based on the software for any
+          permitted purpose.
+
+          ## Patent License
+
+          The licensor grants you a patent license for the software that
+          covers patent claims the licensor can license, or becomes able
+          to license, that you would infringe by using the software.
+
+          ## Noncommercial Purposes
+
+          Any noncommercial purpose is a permitted purpose.
+
+          ## Personal Uses
+
+          Personal use for research, experiment, and testing for
+          the benefit of public knowledge, personal study, private
+          entertainment, hobby projects, amateur pursuits, or religious
+          observance, without any anticipated commercial application,
+          is use for a permitted purpose.
+
+          ## Noncommercial Organizations
+
+          Use by any charitable organization, educational institution,
+          public research organization, public safety or health
+          organization, environmental protection organization,
+          or government institution is use for a permitted purpose
+          regardless of the source of funding or obligations resulting
+          from the funding.
+
+          ## Fair Use
+
+          You may have "fair use" rights for the software under the
+          law. These terms do not limit them.
+
+          ## No Other Rights
+
+          These terms do not allow you to sublicense or transfer any of
+          your licenses to anyone else, or prevent the licensor from
+          granting licenses to anyone else.  These terms do not imply
+          any other licenses.
+
+          ## Patent Defense
+
+          If you make any written claim that the software infringes or
+          contributes to infringement of any patent, your patent license
+          for the software granted under these terms ends immediately. If
+          your company makes such a claim, your patent license ends
+          immediately for work on behalf of your company.
+
+          ## Violations
+
+          The first time you are notified in writing that you have
+          violated any of these terms, or done anything with the software
+          not covered by your licenses, your licenses can nonetheless
+          continue if you come into full compliance with these terms,
+          and take practical steps to correct past violations, within
+          32 days of receiving notice.  Otherwise, all your licenses
+          end immediately.
+
+          ## No Liability
+
+          ***As far as the law allows, the software comes as is, without
+          any warranty or condition, and the licensor will not be liable
+          to you for any damages arising out of these terms or the use
+          or nature of the software, under any kind of legal claim.***
+
+          ## Definitions
+
+          The **licensor** is the individual or entity offering these
+          terms, and the **software** is the software the licensor makes
+          available under these terms.
+
+          **You** refers to the individual or entity agreeing to these
+          terms.
+
+          **Your company** is any legal entity, sole proprietorship,
+          or other kind of organization that you work for, plus all
+          organizations that have control over, are under the control of,
+          or are under common control with that organization.  **Control**
+          means ownership of substantially all the assets of an entity,
+          or the power to direct its management and policies by vote,
+          contract, or otherwise.  Control can be direct or indirect.
+
+          **Your licenses** are all the licenses granted to you for the
+          software under these terms.
+
+          **Use** means anything you do with the software requiring one
+          of your licenses.
+          HG_FILE_END
+      - name: 检查作者更新并验证播放和列表功能
+        id: sync
+        env:
+          HG_ISOLATE_TESTS: 'true'
+        run: python3 "$RUNNER_TEMP/huangguo/source-tools/sync.py"
+      - name: 收集更新文件
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/result"
+          cp "$RUNNER_TEMP/huangguo/huangguo-mine.json" "$RUNNER_TEMP/result/"
+          cp "$RUNNER_TEMP/huangguo/source-tools/upstream.lock.json" "$RUNNER_TEMP/result/huangguo-sync-state.json"
+      - uses: actions/upload-artifact@v4
+        if: steps.sync.outputs.changed == 'true'
+        with:
+          name: validated-source
+          path: ${{ runner.temp }}/result
+          retention-days: 3
+  publish:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: validated-source
+          path: candidate
+      - name: 发布自用版
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          cp candidate/huangguo-mine.json candidate/huangguo-sync-state.json .
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- huangguo-mine.json huangguo-sync-state.json
+          git diff --cached --quiet && exit 0
+          git commit -m 'Sync Huangguo source and preserve personal playback fixes'
+          git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
